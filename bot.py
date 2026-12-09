@@ -878,6 +878,24 @@ def verify_famgateway_order(order_id):
     return response.json()
 
 
+def _famgateway_result_data(payload):
+    """Normalize documented flat responses and common {data:{...}} wrappers."""
+    if not isinstance(payload, dict):
+        return {}
+    nested = payload.get('data')
+    if isinstance(nested, dict):
+        # Keep outer status as fallback, but prefer the actual order fields inside data.
+        merged = dict(payload)
+        merged.update(nested)
+        return merged
+    return payload
+
+
+def famgateway_status(payload):
+    data = _famgateway_result_data(payload)
+    return str(data.get('status') or payload.get('status') or '').strip().lower()
+
+
 def activate_paid_order(order_id, verified_payload):
     row = get_payment_order(order_id)
     if not row:
@@ -886,19 +904,31 @@ def activate_paid_order(order_id, verified_payload):
     _, user_id, days, amount, payable_amount, current_status = row
     if current_status == 'paid':
         return True
-    status = str(verified_payload.get('status', '')).lower()
+    verified_data = _famgateway_result_data(verified_payload)
+    status = famgateway_status(verified_payload)
     if status != 'success':
         return False
-    paid_amount_raw = verified_payload.get('amount')
+
+    # FamGateway's docs describe `amount` as the settled amount, but some API
+    # responses/wrappers expose it under alternate names. Normalize those forms.
+    paid_amount_raw = next((verified_data.get(key) for key in
+                            ('amount', 'paid_amount', 'settled_amount', 'received_amount')
+                            if verified_data.get(key) not in (None, '')), None)
     try:
         paid_amount = round(float(paid_amount_raw), 2)
     except (TypeError, ValueError):
-        logger.error('Payment verification for %s had no valid amount: %r', order_id, paid_amount_raw)
+        logger.error('Payment verification for %s had no valid amount. Payload: %r', order_id, verified_payload)
         return False
-    if abs(paid_amount - round(float(payable_amount), 2)) > 0.001:
-        logger.error('Payment amount mismatch for %s: expected %.2f, received %.2f', order_id, payable_amount, paid_amount)
+
+    # The create-order docs distinguish base `amount` from `payable_amount`;
+    # the latter can be adjusted by ₹0.01 by their collision-protection engine.
+    # Accept either documented order amount representation, but nothing else.
+    allowed_amounts = {round(float(amount), 2), round(float(payable_amount), 2)}
+    if paid_amount not in allowed_amounts:
+        logger.error('Payment amount mismatch for %s: expected one of %s, received %.2f. Payload: %r',
+                     order_id, sorted(allowed_amounts), paid_amount, verified_payload)
         try:
-            bot.send_message(OWNER_ID, f'⚠️ Payment amount mismatch\nOrder: {order_id}\nExpected: ₹{payable_amount:.2f}\nVerified: ₹{paid_amount:.2f}\nUser ID: {user_id}')
+            bot.send_message(OWNER_ID, f'⚠️ Payment amount mismatch\nOrder: {order_id}\nExpected: ₹{payable_amount:.2f} (base ₹{amount:.2f})\nVerified: ₹{paid_amount:.2f}\nUser ID: {user_id}')
         except Exception:
             pass
         return False
@@ -950,7 +980,7 @@ def poll_famgateway_order(chat_id, order_id):
         time.sleep(3)
         try:
             payload = verify_famgateway_order(order_id)
-            status = str(payload.get('status', '')).lower()
+            status = famgateway_status(payload)
             if status == 'success':
                 if activate_paid_order(order_id, payload):
                     return
@@ -1562,9 +1592,9 @@ def command_verify_payment(message):
         return
     try:
         payload = verify_famgateway_order(order_id)
-        if str(payload.get('status', '')).lower() == 'success' and activate_paid_order(order_id, payload):
+        if famgateway_status(payload) == 'success' and activate_paid_order(order_id, payload):
             bot.reply_to(message, '✅ Payment verified. Your subscription is active. Send /start.')
-        elif str(payload.get('status', '')).lower() == 'expired':
+        elif famgateway_status(payload) == 'expired':
             bot.reply_to(message, '⌛ This payment order expired. Use /buy to create a new one.')
         else:
             bot.reply_to(message, '⌛ Payment is still pending. Please wait a moment and try /verify again.')
